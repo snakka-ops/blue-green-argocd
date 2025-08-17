@@ -23,11 +23,10 @@ spec:
     command:
       - cat
     tty: true
-  - name: jnlp
-    image: jenkins/inbound-agent:latest
-    args:
-      - "\$(JENKINS_SECRET)"
-      - "\$(JENKINS_NAME)"
+  - name: argocd-cli
+    image: argoproj/argocd:latest
+    command:
+      - cat
     tty: true
   volumes:
     - name: docker-sock
@@ -42,11 +41,13 @@ spec:
     NAMESPACE    = "jenkins"
     IMAGE_BLUE   = "myapp:blue"
     IMAGE_GREEN  = "myapp:green"
+    ARGOCD_SERVER = "argocd-server.argocd.svc.cluster.local:443"
+    ARGOCD_APP_NAME = "myapp-bluegreen"
   }
 
   parameters {
     choice(name: 'COLOR', choices: ['blue','green'], description: 'Color to deploy')
-    booleanParam(name: 'SWITCH', defaultValue: false, description: 'Switch service to this version?')
+    booleanParam(name: 'PROMOTE', defaultValue: false, description: 'Promote to active?')
   }
 
   stages {
@@ -61,25 +62,48 @@ spec:
       }
     }
 
-    stage('Deploy to Kubernetes') {
+    stage('Update Rollout Image') {
       steps {
         container('kubectl') {
           sh """
-            kubectl apply -n ${NAMESPACE} -f k8s/${params.COLOR}-deployment.yaml
-            kubectl rollout status deployment/myapp-${params.COLOR} -n ${NAMESPACE} --timeout=300s
+            kubectl argo rollouts set image myapp-rollout -n ${NAMESPACE} \\
+              myapp=${params.COLOR == 'blue' ? IMAGE_BLUE : IMAGE_GREEN}
           """
         }
       }
     }
 
-    stage('Switch Traffic') {
-      when { expression { params.SWITCH } }
+    stage('Wait for Rollout') {
       steps {
         container('kubectl') {
           sh """
-            kubectl patch svc myapp-svc -n ${NAMESPACE} \\
-              -p '{\"spec\":{\"selector\":{\"version\":\"${params.COLOR}\"}}}'
+            kubectl argo rollouts get rollout myapp-rollout -n ${NAMESPACE} --watch --timeout=300s
           """
+        }
+      }
+    }
+
+    stage('Promote Rollout') {
+      when { expression { params.PROMOTE } }
+      steps {
+        container('kubectl') {
+          sh """
+            kubectl argo rollouts promote myapp-rollout -n ${NAMESPACE}
+          """
+        }
+      }
+    }
+
+    stage('Sync ArgoCD App') {
+      steps {
+        container('argocd-cli') {
+          withCredentials([usernamePassword(credentialsId: 'argocd-credentials', usernameVariable: 'ARGOCD_USERNAME', passwordVariable: 'ARGOCD_PASSWORD')]) {
+            sh """
+              argocd login ${ARGOCD_SERVER} --username ${ARGOCD_USERNAME} --password ${ARGOCD_PASSWORD} --insecure
+              argocd app sync ${ARGOCD_APP_NAME}
+              argocd app wait ${ARGOCD_APP_NAME} --timeout 300
+            """
+          }
         }
       }
     }
@@ -89,19 +113,18 @@ spec:
     always {
       container('kubectl') {
         sh """
-          echo '=== Service Selector ==='
-          kubectl get svc myapp-svc -n ${NAMESPACE} -o jsonpath='{.spec.selector}'
-          echo
-          echo '=== Current Deployments ==='
-          kubectl get deployments -n ${NAMESPACE} -l app=myapp
+          echo "=== Rollout Status ==="
+          kubectl argo rollouts get rollout myapp-rollout -n ${NAMESPACE}
+          echo "=== Services ==="
+          kubectl get svc -n ${NAMESPACE} -l app=myapp
         """
       }
     }
     success {
-      echo "✅ Pipeline completed successfully."
+      echo "✅ ArgoCD Blue-Green pipeline succeeded."
     }
     failure {
-      echo "❌ Pipeline failed; please review the logs above."
+      echo "❌ Pipeline failed."
     }
   }
 }
